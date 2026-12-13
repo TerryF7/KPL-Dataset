@@ -1,0 +1,16 @@
+[project]
+name = "kpl-dataset"
+version = "0.1.0"
+description = "从腾讯赛事接口采集并构建王者荣耀 KPL 数据集"
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
