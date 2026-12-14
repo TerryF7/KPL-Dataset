@@ -89,6 +89,11 @@ class Archive:
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             self.db = sqlite3.connect(path, check_same_thread=False, timeout=30)
+            # 检查必须早于切换 WAL，防止误把比赛库作为 --archive 写入。
+            tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+            if tables and tables != {"bodies", "observations"}:
+                self.db.close()
+                raise ValueError(f"不是腾讯接口响应归档：{path}")
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.executescript("""
                 CREATE TABLE IF NOT EXISTS bodies (

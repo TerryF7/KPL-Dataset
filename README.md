@@ -170,25 +170,36 @@
 | [赛程](https://prod.comp.smoba.qq.com/leaguesite/matches/open?league_id=20260004) | `matches`、`schedule_slots` |
 | [小局详情](https://prod.comp.smoba.qq.com/leaguesite/battle/open?battle_id=1054884368_27_1794661838) | `games`、`lineups`、`bp_actions` |
 
-## 更新数据
+## 恢复工作库
 
-使用 Python 3.12 和 uv。脚本仅采集腾讯接口数据，重新构建不会应用人工修订。**如需保留手动修改，请用 `--data-dir` 指定其他输出目录。**
+使用 Python 3.12 和 uv。在仓库根目录运行以下命令，将 [v0.3.0 精简版](https://github.com/TerryF7/KPL-Dataset/releases/download/v0.3.0/kpl-data.sqlite3) 恢复到 `data/kpl-data.sqlite3`。
+
+```sh
+uv run --locked python -m kpl_dataset restore --source /path/to/kpl-data.sqlite3
+uv run --locked python -m kpl_dataset check
+```
+
+`restore` 默认读取 `dist/v0.3.0/kpl-data.sqlite3`。程序先校验副本的 SHA-256、SQLite 完整性和外键。已有工作库时默认停止，确认放弃本地更改后可关闭数据库并加 `--replace` 原子替换。恢复过程不联网。
+
+## 采集接口数据
+
+采集命令将腾讯响应归档到 `data/raw/kpl/responses.sqlite3`，将采集库写入 `data/collected/kpl-data.sqlite3`。采集库只包含接口返回的记录，缺少人工修订和战报补录。新采集的数据需经核对后再并入工作库。
 
 ```sh
 uv run --locked python scripts/fetch_data.py
 ```
 
-该命令等同于 `update`，会刷新赛程、补采新小局，并复查未完赛或缺少 BP 的小局。采集失败可直接重试。
+该命令等同于 `update`，会刷新赛程、补采新小局，并复查未完赛或缺少 BP 的小局。采集失败可直接重试。采集库会被重新生成，请勿在其中保存人工修订。
 
 也可以分步运行。
 
 ```sh
 uv run --locked python -m kpl_dataset collect  # 补采缺失响应
 uv run --locked python -m kpl_dataset build    # 从归档离线重建
-uv run --locked python -m kpl_dataset check    # 校验数据库
+uv run --locked python -m kpl_dataset check --data-dir data/collected
 ```
 
-在 `collect` 后加 `--refresh` 可刷新赛程和待复查的小局。`build` 可用 `--archive` 指定归档，`--revision` 指定归档序号，`--data-dir` 指定输出目录。
+在 `collect` 后加 `--refresh` 可刷新赛程和待复查的小局。`build` 可用 `--revision` 指定归档序号。显式指定 `--data-dir` 时，采集库和 `raw/kpl/` 归档均放在该目录下，也可用 `--archive` 单独指定归档路径。只有带采集标记的库可被重复构建。旧版采集库没有标记，请另选空目录。
 
 ## 测试
 
