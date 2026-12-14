@@ -156,9 +156,11 @@
 
 ### 赛程与赛果
 
-- 正式局号见 `games.game_number`，腾讯接口局号见 `games.detail_game_number`。
+- 正式归属与局号使用 `games.match_key`、`games.game_number`。腾讯小局详情的原始局号保留在 `games.detail_game_number`，共 79 局与正式局号不同。
+- `schedule_slots` 保留赛程来源值，其中 75 局的 `game_number` 与正式局号不同，另 1 局的 `match_id` 与正式归属不同。两表的 `match_key`、`game_key` 一致。请勿按原始编号覆盖已核实的局号、归属或比分。
 - `match_data_issues` 保留腾讯原始数据中 9 场系列赛的 12 条异常记录。
 - 2021 年 4 月 29 日广州 TTG 对成都 AG 超玩会按 3 比 1 收录，剔除接口多列的一局。
+- 原始时间字段中，72 场结束早于开始，105 场起止间隔小于已有小局时长之和，5 场缺少结束时间。按比赛时间划分样本时应检查这些记录，不能将两个时间字段之差直接视为比赛时长。
 
 ## 数据来源
 
@@ -200,6 +202,35 @@ uv run --locked python -m kpl_dataset check --data-dir data/collected
 ```
 
 在 `collect` 后加 `--refresh` 可刷新赛程和待复查的小局。`build` 可用 `--revision` 指定归档序号。显式指定 `--data-dir` 时，采集库和 `raw/kpl/` 归档均放在该目录下，也可用 `--archive` 单独指定归档路径。只有带采集标记的库可被重复构建。旧版采集库没有标记，请另选空目录。
+
+## 复核并合入增量
+
+将精简工作库与带采集标记的数据库比较。默认分别读取 `data/kpl-data.sqlite3` 和 `data/collected/kpl-data.sqlite3`，也可用 `--base`、`--collected` 指定文件。以下命令只写新文件或新目录。
+
+```sh
+uv run --locked python -m kpl_dataset diff --league 20260004 --output data/review.json
+```
+
+省略 `--league` 时比对采集库里的所有现行赛事。清单中的 `changes` 按赛事和系列赛列出主键及字段变更前后的值。目录或赛程摘要单独改变不触发批量覆盖。未在本次采集中出现的系列赛列入 `not_observed`，不会删除。冲突、缺局或缺少 BP 的系列赛不开放合并。
+
+只编辑清单的 `review` 部分。逐组核对全部变更，尤其是赛程归属、统一后的选手名和分路，确认后将对应的 `approve` 设为 `true`。新增赛事需一并批准其赛事记录和对应系列赛。未批准的组原样保留。
+
+新增小局或禁选变化时，须在 `orders` 填写证据链接或核验记录编号 `evidence`。常规局将 `mode` 设为 `turn_ranges`，在 `source_orders` 按核实的手序填写各条动作的原始序号，包含空 Ban。同轮双选的两个序号可互换，库内记录相同手次范围。巅峰对决使用 `blind_pick` 和空数组。不能直接把接口数组位置当作 BP 先后。
+
+```sh
+uv run --locked python -m kpl_dataset merge --plan data/review.json --output data/reviewed
+uv run --locked python -m kpl_dataset check --data-dir data/reviewed
+```
+
+合并前重新计算两份输入库的摘要和清单。合并后核验比分、阵营、出场、分路、禁选和手次范围。成功时新目录含合并副本和审计文件 `review.json`。原工作库、采集库和已发布版本不变。后续增量可将新副本传给 `--base`。
+
+## 生成本地精简版
+
+```sh
+uv run --locked python -m kpl_dataset release --source data/reviewed/kpl-data.sqlite3 --version v0.3.1
+```
+
+版本号仅作示例。该命令按[精简版结构](kpl_dataset/compact.sql)导出公开字段，在 `dist/<版本>/` 生成 `kpl-data.sqlite3` 和 `SHA256SUMS`。不会携带本地审计文件、额外表或附加字段。拒绝覆盖已有目录，不创建标签或上传文件。精简工作库不包含完整版的核验材料，无法由此生成完整版。
 
 ## 测试
 

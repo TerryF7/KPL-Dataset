@@ -64,6 +64,9 @@ def check(directory: Path):
     url = (directory / DATABASE).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(url, uri=True)) as db:
         _validate(db)
+        if "game_key" in {row[1] for row in db.execute("PRAGMA table_info(games)")}:
+            from .compact import validate
+            validate(db)
 
 
 def build(archive_path: Path, directory: Path, revision=None):
