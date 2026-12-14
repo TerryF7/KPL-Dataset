@@ -8,7 +8,8 @@ import pytest
 
 from kpl_dataset.__main__ import main
 from kpl_dataset.build import COLLECTION_ID, DATABASE, check
-from kpl_dataset.compact import SCHEMA, turn_slots
+from kpl_dataset.compact import FULL_SCHEMA, SCHEMA, turn_slots
+from kpl_dataset.full import FULL_DATABASE
 from kpl_dataset.increments import compare, merge, write_plan
 from kpl_dataset.release import fingerprint, release
 from kpl_dataset.sources import matches
@@ -59,11 +60,10 @@ def approve(path, bans=10):
     return plan
 
 
-@pytest.fixture
-def pair(tmp_path):
+def make_pair(tmp_path, schema):
     empty = tmp_path / "empty.sqlite3"
     with closing(sqlite3.connect(empty)) as db:
-        db.executescript(SCHEMA)
+        db.executescript(schema)
     initial = tmp_path / "initial.sqlite3"
     collect(initial, mid="1", bans=8)
     plan = tmp_path / "initial.json"
@@ -73,6 +73,122 @@ def pair(tmp_path):
     raw = tmp_path / "collected.sqlite3"
     collect(raw)
     return tmp_path / "work" / DATABASE, raw
+
+
+@pytest.fixture
+def pair(tmp_path):
+    return make_pair(tmp_path, SCHEMA)
+
+
+@pytest.fixture
+def full_pair(tmp_path):
+    base, raw = make_pair(tmp_path, FULL_SCHEMA)
+    with closing(sqlite3.connect(base)) as db, db:
+        db.execute("UPDATE lineups SET player_alias=player_name, player_name='主名' WHERE source_order=1")
+        db.execute("""UPDATE bp_actions SET source='tencent_report', evidence_url='https://v.qq.com/old'
+                      WHERE source_order=18""")
+    return base, raw
+
+
+def test_full_review_and_release(full_pair, tmp_path):
+    base, raw = full_pair
+    plan, out = tmp_path / "plan.json", tmp_path / "out"
+    before = fingerprint(base), fingerprint(raw)
+    args = ["--base", str(base), "--collected", str(raw)]
+    main(["diff", *args, "--output", str(plan)])
+    approved = approve(plan)
+    url = "https://v.qq.com/replay"
+    approved["review"]["api:2"]["orders"]["api:G2"]["evidence"] = url
+    plan.write_text(json.dumps(approved))
+    main(["merge", *args, "--plan", str(plan), "--output", str(out)])
+    assert (fingerprint(base), fingerprint(raw)) == before
+    with closing(sqlite3.connect(out / DATABASE)) as db, db:
+        db.execute("CREATE TABLE notes(value)")
+        db.execute("INSERT INTO notes VALUES('private-note')")
+        db.execute("ALTER TABLE games ADD COLUMN private TEXT")
+        db.execute("UPDATE games SET private='private-field'")
+    main(["release", "--full", "--source", str(out / DATABASE), "--output-dir", str(tmp_path), "--version", "v1.0.0"])
+    target = tmp_path / "v1.0.0"
+    assert {p.name for p in target.iterdir()} == {DATABASE, FULL_DATABASE, "SHA256SUMS"}
+    assert (target / "SHA256SUMS").read_text() == "".join(
+        f"{fingerprint(target / name)}  {name}\n" for name in (DATABASE, FULL_DATABASE))
+    for name in (DATABASE, FULL_DATABASE):
+        content = (target / name).read_bytes()
+        assert b"private-" not in content and "合成逐手记录".encode() not in content
+        assert (b"player_alias" in content) == (name == FULL_DATABASE)
+    with closing(sqlite3.connect(target / FULL_DATABASE)) as db, db:
+        assert db.execute("SELECT player_name,player_alias FROM lineups WHERE player_alias IS NOT NULL").fetchall() == [
+            ("主名", "选手5")]
+        assert db.execute("""SELECT tencent_bp_source_status,tencent_bp_status,bp_status,order_evidence_url
+                             FROM games ORDER BY game_key""").fetchall() == [
+            ("array", "partial", "count_complete", None), ("array", "partial", "count_complete", url)]
+        assert db.execute("""SELECT source,review_status,evidence_url,order_basis FROM bp_actions
+                             WHERE hero_id IS NULL ORDER BY game_key""").fetchall() == [
+            ("tencent_report", "confirmed_empty", "https://v.qq.com/old", "manual_annotation"),
+            ("tencent_bp", "confirmed_empty", url, "manual_annotation")]
+        db.execute("UPDATE games SET duration_ms=123")
+    with pytest.raises(ValueError, match="games 记录不一致"):
+        check(target)
+
+
+def test_full_existing_action_and_alias(full_pair, tmp_path):
+    base, _ = full_pair
+    raw = tmp_path / "same.sqlite3"
+    collect(raw, mid="1", bans=8)
+    assert not compare(base, raw)["changes"]
+    with closing(sqlite3.connect(raw)) as db, db:
+        db.execute("UPDATE bp_actions SET hero_id='1',source_hero_id='1',hero_name='英雄1' WHERE source_order=18")
+        db.execute("UPDATE games SET bp_status='count_complete'")
+    plan = tmp_path / "plan.json"
+    write_plan(base, raw, plan)
+    approve(plan, 8)
+    merge(base, raw, plan, tmp_path / "out")
+    with closing(sqlite3.connect(tmp_path / "out" / DATABASE)) as db:
+        assert db.execute("SELECT tencent_bp_status FROM games").fetchone() == ("count_complete",)
+        assert db.execute("""SELECT source,evidence_url,review_status FROM bp_actions WHERE source_order=18"""
+                          ).fetchone() == ("tencent_bp", None, None)
+        assert db.execute("SELECT player_name,player_alias FROM lineups WHERE source_order=1").fetchone() == (
+            "主名", "选手5")
+
+
+def test_full_restore_is_pinned_and_separate(full_pair, tmp_path, monkeypatch):
+    from kpl_dataset import release as publisher
+
+    base, _ = full_pair
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(publisher, "FULL_SHA256", fingerprint(base))
+    publisher.FULL.parent.mkdir(parents=True)
+    publisher.FULL.write_bytes(base.read_bytes())
+    main(["restore", "--full", "--data-dir", "data/full"])
+    restored = tmp_path / "data/full" / DATABASE
+    assert fingerprint(restored) == fingerprint(base) and not (tmp_path / "data" / DATABASE).exists()
+    with pytest.raises(ValueError, match="SHA-256"):
+        main(["restore", "--source", str(base), "--data-dir", "data/full", "--replace"])
+    assert fingerprint(restored) == fingerprint(base)
+
+
+def test_no_synthetic_full_from_compact(pair, tmp_path):
+    base, _ = pair
+    with pytest.raises(ValueError, match="完整版"):
+        release(base, tmp_path, "v1.0.0", full=True)
+    assert not (tmp_path / "v1.0.0").exists()
+
+
+@pytest.mark.parametrize("sql", [
+    "UPDATE games SET order_evidence_url='file:///private/notes'",
+    "UPDATE games SET tencent_bp_status=NULL",
+    "UPDATE bp_actions SET order_basis='private-note'",
+    "UPDATE bp_actions SET review_status=NULL WHERE hero_id IS NULL",
+    "UPDATE bp_actions SET evidence_url=NULL WHERE source='tencent_report'",
+    "UPDATE lineups SET player_alias=player_name",
+])
+def test_bad_full_rolls_back_both_editions(full_pair, tmp_path, sql):
+    base, _ = full_pair
+    with closing(sqlite3.connect(base)) as db, db:
+        db.execute(sql)
+    with pytest.raises(ValueError):
+        release(base, tmp_path, "v1.0.0", full=True)
+    assert not (tmp_path / "v1.0.0").exists()
 
 
 def test_review_merge_and_clean_release(pair, tmp_path):

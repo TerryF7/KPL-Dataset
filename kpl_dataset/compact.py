@@ -1,4 +1,4 @@
-"""精简版公开结构和业务约束。原始采集库不具备已核验的 BP 手序。"""
+"""两版公开结构和共有的业务约束。原始采集库不具备已核验的 BP 手序。"""
 
 import re
 import sqlite3
@@ -9,26 +9,35 @@ from pathlib import Path
 from .sources.matches import INDEX, game_url, schedule_url
 
 SCHEMA = Path(__file__).with_name("compact.sql").read_text(encoding="utf-8")
+FULL_SCHEMA = SCHEMA + "\n" + Path(__file__).with_name("full.sql").read_text(encoding="utf-8")
 TABLES = ("leagues", "matches", "games", "schedule_slots", "lineups", "bp_actions", "match_data_issues")
 
 
-def _columns():
+def _columns(schema):
     with closing(sqlite3.connect(":memory:")) as db:
-        db.executescript(SCHEMA)
+        db.executescript(schema)
         return {name: tuple(r[1] for r in db.execute(f"PRAGMA table_info({name})")) for name in TABLES}
 
 
-COLUMNS = _columns()
+COLUMNS = _columns(SCHEMA)
+FULL_COLUMNS = _columns(FULL_SCHEMA)
 
 
-def require_compact(db, *, exact=False):
+def require_schema(db, *, full=False, exact=False):
+    edition = "完整版" if full else "精简版"
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
     if not set(TABLES) <= tables or (exact and tables != set(TABLES)):
-        raise ValueError("需要精简版工作库的公开表")
-    for name, columns in COLUMNS.items():
+        raise ValueError(f"需要{edition}工作库的公开表")
+    for name, columns in (FULL_COLUMNS if full else COLUMNS).items():
         actual = tuple(r[1] for r in db.execute(f"PRAGMA table_xinfo({name})"))
         if not set(columns) <= set(actual) or (exact and actual != columns):
-            raise ValueError(f"{name} 字段不符合精简版结构")
+            raise ValueError(f"{name} 字段不符合{edition}结构")
+
+
+def work_is_full(db):
+    full = any(r[1] == "player_alias" for r in db.execute("PRAGMA table_xinfo(lineups)"))
+    require_schema(db, full=full, exact=True)
+    return full
 
 
 def turn_slots(bans):
@@ -58,7 +67,7 @@ def _source(key, identifier, url, api_url, number=None):
 
 def validate(db):
     """保留战报键、原始赛程局号、空 Ban 和已知缺失，仅用正式局号重算比分。"""
-    require_compact(db)
+    require_schema(db)
 
     def reject(reason, query):
         row = db.execute(query + " LIMIT 1").fetchone()

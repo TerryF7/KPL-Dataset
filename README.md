@@ -174,14 +174,16 @@
 
 ## 恢复工作库
 
-使用 Python 3.12 和 uv。在仓库根目录运行以下命令，将 [v0.3.0 精简版](https://github.com/TerryF7/KPL-Dataset/releases/download/v0.3.0/kpl-data.sqlite3) 恢复到 `data/kpl-data.sqlite3`。
+使用 Python 3.12 和 uv。从 [v0.3.0](https://github.com/TerryF7/KPL-Dataset/releases/tag/v0.3.0) 下载所需版本，放入 `dist/v0.3.0/`。在仓库根目录运行以下命令，恢复完整版以便后续同时生成两版。
 
 ```sh
-uv run --locked python -m kpl_dataset restore --source /path/to/kpl-data.sqlite3
+uv run --locked python -m kpl_dataset restore --full
 uv run --locked python -m kpl_dataset check
 ```
 
-`restore` 默认读取 `dist/v0.3.0/kpl-data.sqlite3`。程序先校验副本的 SHA-256、SQLite 完整性和外键。已有工作库时默认停止，确认放弃本地更改后可关闭数据库并加 `--replace` 原子替换。恢复过程不联网。
+`restore --full` 读取 `kpl-data-full.sqlite3`，省略 `--full` 时读取精简版 `kpl-data.sqlite3`。两种工作库都保存为 `data/kpl-data.sqlite3`。可用 `--source` 指定下载文件，或用 `--data-dir data/full` 将完整版恢复到独立目录。
+
+恢复时离线校验 SHA-256、SQLite 完整性、外键和赛事记录。已有工作库时默认停止，确认放弃本地更改后可关闭数据库并加 `--replace` 原子替换。
 
 ## 采集接口数据
 
@@ -205,7 +207,7 @@ uv run --locked python -m kpl_dataset check --data-dir data/collected
 
 ## 复核并合入增量
 
-将精简工作库与带采集标记的数据库比较。默认分别读取 `data/kpl-data.sqlite3` 和 `data/collected/kpl-data.sqlite3`，也可用 `--base`、`--collected` 指定文件。以下命令只写新文件或新目录。
+`diff` 和 `merge` 自动识别工作库的版本。默认读取 `data/kpl-data.sqlite3` 和 `data/collected/kpl-data.sqlite3`。若使用独立目录，两条命令都需加 `--base data/full/kpl-data.sqlite3`。可用 `--collected` 指定采集库。以下命令只写新文件或新目录。
 
 ```sh
 uv run --locked python -m kpl_dataset diff --league 20260004 --output data/review.json
@@ -224,13 +226,18 @@ uv run --locked python -m kpl_dataset check --data-dir data/reviewed
 
 合并前重新计算两份输入库的摘要和清单。合并后核验比分、阵营、出场、分路、禁选和手次范围。成功时新目录含合并副本和审计文件 `review.json`。原工作库、采集库和已发布版本不变。后续增量可将新副本传给 `--base`。
 
-## 生成本地精简版
+完整版保留已有的选手别名和核验记录。新增小局保留腾讯原始 BP 状态，人工核实的常规 BP 手序标记为 `manual_annotation`。填写的公开网页链接会随完整版发布，核验记录编号和本地备注仅保存在 `review.json`。
+
+## 生成本地发布库
 
 ```sh
-uv run --locked python -m kpl_dataset release --source data/reviewed/kpl-data.sqlite3 --version v0.3.1
+uv run --locked python -m kpl_dataset release --full --source data/reviewed/kpl-data.sqlite3 --version v0.3.1
+uv run --locked python -m kpl_dataset check --data-dir dist/v0.3.1
 ```
 
-版本号仅作示例。该命令按[精简版结构](kpl_dataset/compact.sql)导出公开字段，在 `dist/<版本>/` 生成 `kpl-data.sqlite3` 和 `SHA256SUMS`。不会携带本地审计文件、额外表或附加字段。拒绝覆盖已有目录，不创建标签或上传文件。精简工作库不包含完整版的核验材料，无法由此生成完整版。
+版本号仅作示例。`release --full` 从同一份完整版工作库生成[精简版](kpl_dataset/compact.sql) `kpl-data.sqlite3`、[完整版](kpl_dataset/full.sql) `kpl-data-full.sqlite3` 和 `SHA256SUMS`。程序校验两版的 101 个共有字段及完整版的 8 个核验字段，全部通过后才写入版本目录。
+
+省略 `--full` 时只生成精简版和校验清单。精简工作库缺少核验字段，只能导出精简版。导出时排除审计文件、额外表和附加字段，不覆盖已有目录，不创建标签或上传文件。
 
 ## 测试
 

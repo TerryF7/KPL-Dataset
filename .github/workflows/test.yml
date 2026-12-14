@@ -20,7 +20,7 @@ jobs:
         run: python3 -m pip install uv==0.13.13
       - name: Check the collection command
         run: uv run --locked python scripts/fetch_data.py --help
-      - name: Download the dataset for release validation
+      - name: Download both dataset editions for release validation
         if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -29,8 +29,10 @@ jobs:
           if [ -z "$RELEASE_TAG" ]; then
             RELEASE_TAG=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           fi
-          gh release download "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" -D dist -p kpl-data.sqlite3
+          gh release download "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" -D dist \
+            -p kpl-data.sqlite3 -p kpl-data-full.sqlite3
           test -s dist/kpl-data.sqlite3
+          test -s dist/kpl-data-full.sqlite3
           echo "KPL_TEST_DATA_DIR=dist" >> "$GITHUB_ENV"
-      - name: Test Tencent API collection and SQLite builds offline
+      - name: Test collection, reviewed increments and both SQLite editions offline
         run: uv run --locked pytest -q

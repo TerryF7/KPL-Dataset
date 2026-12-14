@@ -8,7 +8,8 @@ from contextlib import closing
 from pathlib import Path
 
 from .build import COLLECTION_ID, DATABASE, _validate, check
-from .compact import COLUMNS, require_compact, turn_slots
+from .compact import COLUMNS, FULL_COLUMNS, turn_slots, work_is_full
+from .full import evidence_url
 from .release import fingerprint, new_directory
 
 KEYS = {
@@ -54,13 +55,14 @@ def _series(db, match, *, raw):
                                  if raw else dict(slot))
 
 
-def _change(table, before, after):
+def _change(table, before, after, *, full=False):
+    columns = (FULL_COLUMNS if full else COLUMNS)[table]
     key = {c: after[c] for c in KEYS[table]}
     if before is None:
-        row = {c: after[c] for c in COLUMNS[table] if c in after and c not in ORDER_FIELDS}
+        row = {c: after[c] for c in columns if c in after and c not in ORDER_FIELDS}
         return dict(table=table, key=key, before=None, after=row)
     # 目录和赛程摘要由多条记录共享，单纯摘要变化不应覆盖已核验的历史。
-    fields = [c for c in COLUMNS[table] if c not in ORDER_FIELDS and c != "source_sha256"
+    fields = [c for c in columns if c not in ORDER_FIELDS and c != "source_sha256"
               and c in after and before[c] != after[c]]
     if fields:
         if "source_sha256" in after and before["source_sha256"] != after["source_sha256"]:
@@ -68,7 +70,25 @@ def _change(table, before, after):
         return dict(table=table, key=key, before={c: before[c] for c in fields}, after={c: after[c] for c in fields})
 
 
-def _compare_series(base, collected, match, issues):
+def _review_fields(table, before, row):
+    """核验字段只取自已审定的历史或实际接口记录，不从采集库读同名附加列。"""
+    for field in FULL_COLUMNS[table][len(COLUMNS[table]):]:
+        row.pop(field, None)
+    if table == "games" and before is None:
+        row.update(tencent_bp_source_status=row["bp_source_status"], tencent_bp_status=row["bp_status"])
+    if table == "lineups" and before and before["player_alias"]:
+        if row["player_name"] == before["player_alias"]:
+            row["player_name"] = before["player_name"]
+        elif row["player_name"] != before["player_name"]:
+            row["player_alias"] = None
+    if table == "bp_actions" and (not before or any(
+        row[c] != before[c] for c in ("camp", "action", "hero_id", "hero_name", "source_hero_id")
+    )):
+        empty = row["action"] == "ban" and row["hero_id"] is None
+        row.update(source="tencent_bp", evidence_url=None, review_status="confirmed_empty" if empty else None)
+
+
+def _compare_series(base, collected, match, issues, *, full):
     key = "api:" + match["match_id"]
     previous = base.execute("SELECT * FROM matches WHERE match_key=?", (key,)).fetchone()
     old = {(table, _key(table, row)): row for table, row in _series(base, previous, raw=False)} if previous else {}
@@ -86,12 +106,14 @@ def _compare_series(base, collected, match, issues):
                 continue
             seen.add(k)
             if table == "games":
-                game_sources[row["game_key"]] = row["source_sha256"]
+                game_sources[row["game_key"]] = row
                 if k not in old and base.execute("SELECT 1 FROM games WHERE game_key=?", (row["game_key"],)).fetchone():
                     conflicts.append(f"{row['game_key']} 已归属其他系列赛")
                 if row["status"] != 2 or row["bp_source_status"] != "array":
                     conflicts.append(f"{row['game_key']} 未完结或缺少 BP")
-            if change := _change(table, old.get(k), row):
+            if full:
+                _review_fields(table, old.get(k), row)
+            if change := _change(table, old.get(k), row, full=full):
                 rows.append(change)
                 if table == "bp_actions" or (table == "games" and k not in old):
                     orders.add(row["game_key"])
@@ -99,12 +121,22 @@ def _compare_series(base, collected, match, issues):
         conflicts.append(str(exc))
     # 详情中只有出场或 BP 变化时，games 也要指向本次复核的原始响应。
     edited = {r["key"]["game_key"] for r in rows if r["table"] in ("lineups", "bp_actions")}
-    edited -= {r["key"]["game_key"] for r in rows if r["table"] == "games"}
+    game_changes = {r["key"]["game_key"]: r for r in rows if r["table"] == "games"}
     for gid in sorted(edited):
-        previous_digest = old["games", (gid,)]["source_sha256"]
-        if previous_digest != game_sources[gid]:
-            rows.append(dict(table="games", key={"game_key": gid}, before={"source_sha256": previous_digest},
-                             after={"source_sha256": game_sources[gid]}))
+        previous = old.get(("games", (gid,)))
+        if not previous:
+            continue
+        game = game_sources[gid]
+        fields = {"source_sha256": game["source_sha256"]}
+        if full and gid in orders:
+            fields.update(tencent_bp_source_status=game["bp_source_status"], tencent_bp_status=game["bp_status"])
+        changed = {c: v for c, v in fields.items() if previous[c] != v}
+        if changed:
+            if gid not in game_changes:
+                game_changes[gid] = dict(table="games", key={"game_key": gid}, before={}, after={})
+                rows.append(game_changes[gid])
+            game_changes[gid]["before"].update({c: previous[c] for c in changed})
+            game_changes[gid]["after"].update(changed)
     missing = sorted({k[0] for table, k in old.keys() - seen if table != "matches"})
     if missing:
         conflicts.append("采集缺少已核验的记录，保留原值：" + "、".join(missing))
@@ -119,9 +151,9 @@ def compare(base: Path, collected: Path, league=None):
     stamps = fingerprint(base), fingerprint(collected)
     changes, issues = {}, defaultdict(list)
     with closing(_read(base)) as work, closing(_read(collected)) as raw:
-        require_compact(work, exact=True)
+        full = work_is_full(work)
         if work.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger'").fetchone():
-            raise ValueError("工作库含自定义触发器，请先导出干净的精简库")
+            raise ValueError("工作库含自定义触发器，请先导出干净的发布库")
         if raw.execute("PRAGMA application_id").fetchone()[0] != COLLECTION_ID:
             raise ValueError("增量来源必须为 build 或 update 生成的采集库")
         _validate(raw)
@@ -144,7 +176,7 @@ def compare(base: Path, collected: Path, league=None):
                                          ORDER BY match_id""", (lid,)):
                 key = "api:" + match["match_id"]
                 absent.discard(key)
-                if diff := _compare_series(work, raw, match, issues[key] + issues["league:" + lid]):
+                if diff := _compare_series(work, raw, match, issues[key] + issues["league:" + lid], full=full):
                     changes[key] = diff
     if stamps != (fingerprint(base), fingerprint(collected)):
         raise ValueError("比对过程中输入库发生变化")
@@ -180,7 +212,7 @@ def _apply(db, row):
         raise ValueError(f"待修改记录不存在或不唯一：{key}")
 
 
-def _apply_order(db, game, decision):
+def _apply_order(db, game, decision, *, full):
     if not isinstance(decision, dict) or set(decision) != {"evidence", "mode", "source_orders"}:
         raise ValueError(f"{game} 的 BP 核验格式无效")
     source, mode, order = decision["evidence"], decision["mode"], decision["source_orders"]
@@ -201,6 +233,13 @@ def _apply_order(db, game, decision):
     else:
         raise ValueError(f"{game} 赛制与禁用位数不符")
     db.execute("UPDATE games SET bp_status=?,order_status=? WHERE game_key=?", (status, mode, game))
+    if full:
+        url = evidence_url(source.strip())
+        db.execute("UPDATE games SET order_evidence_url=? WHERE game_key=?", (url, game))
+        db.execute("UPDATE bp_actions SET order_basis=? WHERE game_key=?",
+                   ("manual_annotation" if bans else None, game))
+        db.execute("""UPDATE bp_actions SET evidence_url=? WHERE game_key=? AND source='tencent_bp'
+                      AND review_status='confirmed_empty' AND evidence_url IS NULL""", (url, game))
 
 
 def _approved(plan, expected):
@@ -237,13 +276,14 @@ def merge(base: Path, collected: Path, plan_path: Path, output: Path):
             raise ValueError("工作库已变化")
         with closing(sqlite3.connect(database)) as db, db:
             db.execute("PRAGMA foreign_keys=ON")
+            full = work_is_full(db)
             for key, change in expected["changes"].items():
                 if key not in selected:
                     continue
                 for row in change["rows"]:
                     _apply(db, row)
                 for gid, decision in selected[key]["orders"].items():
-                    _apply_order(db, gid, decision)
+                    _apply_order(db, gid, decision, full=full)
         check(staged)
         if fingerprint(base) != expected["base_sha256"] or fingerprint(collected) != expected["collected_sha256"]:
             raise ValueError("合并过程中输入库发生变化")

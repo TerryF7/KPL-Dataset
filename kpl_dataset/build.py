@@ -59,14 +59,28 @@ def _validate(db):
         raise ValueError("归档中没有小局")
 
 
-def check(directory: Path):
-    """只读校验 SQLite 数据库及赛事数据完整性。"""
-    url = (directory / DATABASE).resolve().as_uri() + "?mode=ro"
+@contextmanager
+def _checked(path):
+    url = path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(url, uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
         _validate(db)
         if "game_key" in {row[1] for row in db.execute("PRAGMA table_info(games)")}:
-            from .compact import validate
+            from .compact import validate, work_is_full
+            from .full import validate_full
             validate(db)
+            if work_is_full(db):
+                validate_full(db)
+        yield db
+
+
+def check(directory: Path):
+    """校验采集库或工作库。发布目录有两版时同时比对全部公开记录。"""
+    from .full import FULL_DATABASE, compare_editions
+    with _checked(directory / DATABASE) as db:
+        if (directory / FULL_DATABASE).exists():
+            with _checked(directory / FULL_DATABASE) as full:
+                compare_editions(db, full)
 
 
 def build(archive_path: Path, directory: Path, revision=None):
